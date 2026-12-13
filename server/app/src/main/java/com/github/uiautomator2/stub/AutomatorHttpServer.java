@@ -26,6 +26,8 @@ package com.github.uiautomator2.stub;
 import androidx.test.InstrumentationRegistry;
 import androidx.test.uiautomator.UiDevice;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.googlecode.jsonrpc4j.JsonRpcServer;
 
 import java.io.ByteArrayInputStream;
@@ -45,8 +47,21 @@ public class AutomatorHttpServer extends NanoHTTPD {
 
     public static final int DEFAULT_PORT = 9008;
 
+    private final AccessGuard guard;
+    private final ShellRunner shellRunner = new ShellRunner();
+    private final ObjectMapper mapper = new ObjectMapper();
+
     public AutomatorHttpServer(int port) {
-        super(port);
+        this("127.0.0.1", port, null);
+    }
+
+    /**
+     * @param host  address to listen on; null listens on all interfaces
+     * @param guard token check for every request, or null for no auth (then only use loopback)
+     */
+    public AutomatorHttpServer(String host, int port, AccessGuard guard) {
+        super(host, port);
+        this.guard = guard;
     }
 
     private Map<String, JsonRpcServer> router = new HashMap<String, JsonRpcServer>();
@@ -79,6 +94,13 @@ public class AutomatorHttpServer extends NanoHTTPD {
     @Override
     public Response serve(IHTTPSession session) {
         String uri = session.getUri();
+        if (guard != null && !guard.allows(session.getHeaders().get("authorization"))) {
+            Log.e("rejected unauthenticated request to " + uri + " from " + session.getRemoteIpAddress());
+            return newFixedLengthResponse(Response.Status.UNAUTHORIZED, MIME_PLAINTEXT, "Unauthorized");
+        }
+        if ("/shell".equals(uri)) {
+            return serveShell(session);
+        }
         if (Method.POST.equals(session.getMethod()) && router.containsKey(uri)
                 && session.getHeaders().containsKey("content-length")) {
             try {
@@ -89,6 +111,31 @@ public class AutomatorHttpServer extends NanoHTTPD {
             }
         }
         return super.serve(session);
+    }
+
+    /**
+     * POST /shell with {"command": "...", "timeoutSeconds": 30}: runs the command as the server's user (shell).
+     * Only available when the server has a token, so an unauthenticated server never runs commands.
+     */
+    private Response serveShell(IHTTPSession session) {
+        if (guard == null) {
+            return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "/shell needs the server to run with --token-file");
+        }
+        if (!Method.POST.equals(session.getMethod()) || !session.getHeaders().containsKey("content-length")) {
+            return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "POST a JSON body");
+        }
+        try {
+            JsonNode body = mapper.readTree(readPostData(session));
+            String command = body.path("command").asText(null);
+            int timeoutSeconds = body.path("timeoutSeconds").asInt(30);
+            byte[] result = mapper.writeValueAsBytes(shellRunner.run(command, timeoutSeconds));
+            return newFixedLengthResponse(Response.Status.OK, "application/json", new ByteArrayInputStream(result), result.length);
+        } catch (IllegalArgumentException e) {
+            return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, e.getMessage());
+        } catch (IOException | InterruptedException e) {
+            Log.e("shell command failed", e);
+            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, e.toString());
+        }
     }
 
     private byte[] readPostData(IHTTPSession session) throws IOException {
